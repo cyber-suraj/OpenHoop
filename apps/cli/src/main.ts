@@ -68,20 +68,49 @@ export async function main(argv: readonly string[], sink: Sink): Promise<number>
   }
 }
 
-function flush(stream: NodeJS.WriteStream): Promise<void> {
-  return new Promise((resolve) => {
-    stream.write('', () => resolve());
+// A downstream reader may close its pipe while main is still running. Do not
+// exit from the stream error handler: main's finally block owns the cleanup.
+function processWriter(stream: NodeJS.WriteStream) {
+  let closed = false;
+  let failure: Error | undefined;
+  const record = (error?: Error | null): void => {
+    if (error === undefined || error === null) return;
+    closed = true;
+    if ((error as NodeJS.ErrnoException).code !== 'EPIPE') failure ??= error;
+  };
+  stream.on('error', record);
+
+  const write = (text: string): void => {
+    if (closed || stream.destroyed) return;
+    stream.write(text, record);
+  };
+  const flush = (): Promise<void> => new Promise((resolve) => {
+    if (closed || stream.destroyed) {
+      resolve();
+      return;
+    }
+    stream.write('', (error) => {
+      record(error);
+      resolve();
+    });
   });
+  return { write, flush, failure: () => failure, available: () => !closed && !stream.destroyed };
 }
 
 async function runFromProcess(): Promise<void> {
-  const code = await main(process.argv.slice(2), {
-    stdout: (text) => void process.stdout.write(text),
-    stderr: (text) => void process.stderr.write(text),
-  });
-  await flush(process.stdout);
-  await flush(process.stderr);
-  process.exit(code);
+  const stdout = processWriter(process.stdout);
+  const stderr = processWriter(process.stderr);
+  const code = await main(process.argv.slice(2), { stdout: stdout.write, stderr: stderr.write });
+  await stdout.flush();
+  await stderr.flush();
+
+  const failures = [stdout.failure(), stderr.failure()].filter((error): error is Error => error !== undefined);
+  for (const error of failures) {
+    const diagnostic = stderr.available() ? stderr : stdout;
+    diagnostic.write(`error: ${errorMessage(error)}\n`);
+    await diagnostic.flush();
+  }
+  process.exit(failures.length > 0 && code === 0 ? 1 : code);
 }
 
 const entry = process.argv[1];
